@@ -1,0 +1,12 @@
+*.mp4
+*.mkv
+*.mov
+.gradle/
+.cxx/
+app/.cxx/
+build/
+app/build/
+release_out/
+.idea/
+local.properties
+*.iml
