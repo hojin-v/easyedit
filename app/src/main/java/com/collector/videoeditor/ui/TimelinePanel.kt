@@ -10,6 +10,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -20,6 +23,7 @@ import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -70,6 +74,7 @@ import kotlin.math.roundToInt
 fun TimelinePanel(
     state: EditorUiState,
     onSeek: (Long, Boolean) -> Unit,
+    onTrimHandleDragStart: () -> Unit,
     onUpdateSelection: (Long, Long) -> Unit,
     onKeepSelectedOnly: () -> Unit,
     onCutAndSplice: () -> Unit,
@@ -85,29 +90,32 @@ fun TimelinePanel(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
-    // Galaxy Gallery hold-to-zoom state
+    // Galaxy Gallery hold-to-zoom & pinch-to-zoom state
     var isZoomed by remember { mutableStateOf(false) }
+    var isPinchZoomed by remember { mutableStateOf(false) }
     var viewStartMs by remember(durationMs) { mutableLongStateOf(0L) }
     var viewEndMs by remember(durationMs) { mutableLongStateOf(durationMs) }
     var zoomedThumbs by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
     var zoomedLoadedStartMs by remember { mutableLongStateOf(0L) }
     var zoomedLoadedEndMs by remember { mutableLongStateOf(0L) }
 
-    // Floating single timecode right above the active handle (like Galaxy Gallery's "0:23")
+    // Floating single timecode pill right above the active handle (exact Galaxy Gallery style)
     var isDragging by remember { mutableStateOf(false) }
+    var activeDragTarget by remember { mutableIntStateOf(-1) } // 1=Left, 2=Right, 0=Playhead, -1=None
     var activeHandleX by remember { mutableFloatStateOf(0f) }
     var activeTimeMs by remember { mutableLongStateOf(0L) }
 
     // Smoothly expand filmstrip horizontal padding from 22dp (normal) -> 0dp (edge-to-edge zoomed!) like Galaxy Gallery
     val sideMarginDp by animateDpAsState(
         targetValue = if (isZoomed) 0.dp else 22.dp,
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = tween(durationMillis = 160),
         label = "filmstripExpand"
     )
     val sideMarginPx = with(density) { sideMarginDp.toPx() }
 
     LaunchedEffect(durationMs, isZoomed) {
         if (!isZoomed) {
+            isPinchZoomed = false
             viewStartMs = 0L
             viewEndMs = durationMs
             zoomedThumbs = emptyList()
@@ -157,29 +165,60 @@ fun TimelinePanel(
             .background(EditorColors.SurfaceDark)
             .padding(top = 4.dp, bottom = 10.dp)
     ) {
-        // Minimal Floating Timecode directly above the active handle (EXACT Galaxy Gallery style, zero clutter!)
+        // Floating One UI Timecode Pill directly above the active handle + zoom-reset pill when pinch-zoomed
         var containerWidthPx by remember { mutableFloatStateOf(1f) }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(22.dp)
+                .height(26.dp)
                 .onSizeChanged { containerWidthPx = it.width.toFloat().coerceAtLeast(1f) }
         ) {
             if (isDragging) {
                 val labelText = if (isZoomed) formatPreciseTimeMs(activeTimeMs) else formatTimeMs(activeTimeMs)
-                val pillHalfW = with(density) { 36.dp.toPx() }
+                val pillHalfW = with(density) { (if (isZoomed) 40.dp else 28.dp).toPx() }
                 val clampedX = (activeHandleX - pillHalfW).coerceIn(8f, (containerWidthPx - pillHalfW * 2f - 8f).coerceAtLeast(8f))
-                Text(
-                    text = labelText,
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.offset { IntOffset(clampedX.roundToInt(), 0) }
-                )
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(clampedX.roundToInt(), 0) }
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(EditorColors.CardElevated)
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = labelText,
+                        color = if (activeDragTarget == 1 || activeDragTarget == 2) EditorColors.TrimYellow else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            } else if (isPinchZoomed) {
+                val zoomRatio = (durationMs.toFloat() / viewSpanMs.toFloat()).coerceAtLeast(1f)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 12.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(EditorColors.CardElevated)
+                        .clickable {
+                            isPinchZoomed = false
+                            isZoomed = false
+                        }
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.ZoomOutMap, contentDescription = null, tint = EditorColors.OneUiBlue, modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "${"%.1f".format(zoomRatio)}x · 전체 보기",
+                        color = EditorColors.OneUiBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 
-        // Interactive Galaxy Gallery Filmstrip Trim Bar
+        // Interactive Galaxy Gallery Filmstrip Trim Bar (Hold-to-Zoom + Two-Finger Pinch-to-Zoom!)
         var stripWidthPx by remember { mutableFloatStateOf(1f) }
         val curSelStart by rememberUpdatedState(state.selectionStartMs)
         val curSelEnd by rememberUpdatedState(state.selectionEndMs)
@@ -187,14 +226,15 @@ fun TimelinePanel(
         val curViewStart by rememberUpdatedState(viewStartMs)
         val curViewEnd by rememberUpdatedState(viewEndMs)
         val curZoomed by rememberUpdatedState(isZoomed)
+        val curPinchZoomed by rememberUpdatedState(isPinchZoomed)
         val curMarginPx by rememberUpdatedState(sideMarginPx)
 
-        val handleVisualW = with(density) { 14.dp.toPx() }
+        val handleVisualW = with(density) { 15.dp.toPx() }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
+                .height(66.dp)
                 .onSizeChanged { stripWidthPx = it.width.toFloat().coerceAtLeast(1f) }
                 .pointerInput(durationMs) {
                     awaitEachGesture {
@@ -218,25 +258,34 @@ fun TimelinePanel(
                             return (curViewStart + (frac * span).toLong()).coerceIn(0L, durationMs)
                         }
 
-                        val leftX = msToX(curSelStart)
-                        val rightX = msToX(curSelEnd)
-                        val dL = abs(down.position.x - leftX)
-                        val dR = abs(down.position.x - rightX)
-                        val hitRadius = with(density) { 28.dp.toPx() }
+                        // Center hit-test on the actual visual handle bars (left sits left of leftX, right sits right of rightX)
+                        val leftVisualCenterX = msToX(curSelStart) - handleVisualW * 0.5f
+                        val rightVisualCenterX = msToX(curSelEnd) + handleVisualW * 0.5f
+                        val dL = abs(down.position.x - leftVisualCenterX)
+                        val dR = abs(down.position.x - rightVisualCenterX)
+                        val hitRadius = with(density) { 32.dp.toPx() }
 
                         // 1 = Left handle, 2 = Right handle, 0 = Playhead scrub
                         val dragTarget = when {
-                            dL <= hitRadius && dL <= dR -> 1
-                            dR <= hitRadius -> 2
+                            dL <= hitRadius && dL <= dR && curSelStart in curViewStart..curViewEnd -> 1
+                            dR <= hitRadius && curSelEnd in curViewStart..curViewEnd -> 2
                             else -> 0
                         }
+
+                        var undoRecordedForDrag = false
+                        var wasPinching = false
+                        var enteredHoldZoom = false
 
                         var lastTargetMs = when (dragTarget) {
                             1 -> curSelStart
                             2 -> curSelEnd
                             else -> xToMs(down.position.x)
                         }
+                        if (dragTarget == 1 || dragTarget == 2) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
                         isDragging = true
+                        activeDragTarget = dragTarget
                         activeHandleX = msToX(lastTargetMs)
                         activeTimeMs = lastTargetMs
                         onSeek(lastTargetMs, false)
@@ -248,17 +297,16 @@ fun TimelinePanel(
 
                         fun scheduleHoldZoom() {
                             holdJob?.cancel()
-                            if (curZoomed || durationMs <= 20_000L) return
+                            if (curZoomed || durationMs <= 12_000L) return
                             holdJob = scope.launch {
-                                // Require a genuine intentional 900ms pause (still finger) so normal dragging NEVER slips into zoom!
-                                delay(900L)
+                                // Galaxy Gallery crisp 500ms hold-to-zoom!
+                                delay(500L)
                                 val anchorMs = when (dragTarget) {
                                     1 -> curSelStart
                                     2 -> curSelEnd
                                     else -> lastTargetMs
                                 }
-                                // Crisp local precision zoom window (12s..24s across 8 tiles -> 8 distinct real frames in ~200ms!)
-                                val zoomSpan = (durationMs / 24L).coerceIn(12_000L, 24_000L)
+                                val zoomSpan = (durationMs / 18L).coerceIn(6_000L, 20_000L)
                                 val fingerFrac = (latestFingerX / stripWidthPx).coerceIn(0.08f, 0.92f)
                                 var s = (anchorMs - (fingerFrac * zoomSpan).toLong())
                                     .coerceIn(0L, (durationMs - zoomSpan).coerceAtLeast(0L))
@@ -267,6 +315,7 @@ fun TimelinePanel(
 
                                 viewStartMs = s
                                 viewEndMs = e
+                                enteredHoldZoom = true
                                 isZoomed = true
                                 activeHandleX = latestFingerX
                                 activeTimeMs = anchorMs
@@ -277,14 +326,14 @@ fun TimelinePanel(
 
                         scheduleHoldZoom()
 
-                        // Edge auto-pan loop while in zoomed precision mode
+                        // Edge auto-pan loop while dragging in zoomed precision mode
                         edgePanJob = scope.launch {
                             while (true) {
-                                delay(45L)
-                                if (!curZoomed) continue
-                                val edgeZone = stripWidthPx * 0.10f
+                                delay(40L)
+                                if (!curZoomed || wasPinching) continue
+                                val edgeZone = stripWidthPx * 0.11f
                                 val span = (curViewEnd - curViewStart).coerceAtLeast(1000L)
-                                val panStep = (span / 35L).coerceAtLeast(40L)
+                                val panStep = (span / 32L).coerceAtLeast(35L)
                                 var shifted = false
                                 if (latestFingerX < edgeZone && curViewStart > 0L) {
                                     val ns = (curViewStart - panStep).coerceAtLeast(0L)
@@ -301,12 +350,20 @@ fun TimelinePanel(
                                     val ms = xToMs(latestFingerX)
                                     when (dragTarget) {
                                         1 -> {
-                                            val c = ms.coerceIn(0L, (curSelEnd - 100L).coerceAtLeast(0L))
+                                            if (!undoRecordedForDrag) {
+                                                onTrimHandleDragStart()
+                                                undoRecordedForDrag = true
+                                            }
+                                            val c = ms.coerceIn(0L, (curSelEnd - 200L).coerceAtLeast(0L))
                                             onUpdateSelection(c, curSelEnd)
                                             lastTargetMs = c
                                         }
                                         2 -> {
-                                            val c = ms.coerceIn((curSelStart + 100L).coerceAtMost(durationMs), durationMs)
+                                            if (!undoRecordedForDrag) {
+                                                onTrimHandleDragStart()
+                                                undoRecordedForDrag = true
+                                            }
+                                            val c = ms.coerceIn((curSelStart + 200L).coerceAtMost(durationMs), durationMs)
                                             onUpdateSelection(curSelStart, c)
                                             lastTargetMs = c
                                         }
@@ -320,6 +377,42 @@ fun TimelinePanel(
 
                         while (true) {
                             val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+
+                            // Two-finger Pinch-to-Zoom & Pan on Timeline (One UI 6/7 Gallery style!)
+                            if (pressed.size >= 2 && durationMs > 4_000L) {
+                                if (!wasPinching) {
+                                    wasPinching = true
+                                    holdJob?.cancel()
+                                    isDragging = false
+                                    activeDragTarget = -1
+                                }
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+                                if (abs(zoom - 1f) > 0.004f || abs(pan.x) > 0.5f) {
+                                    val oldSpan = (curViewEnd - curViewStart).coerceAtLeast(1000L)
+                                    val minSpan = (durationMs / 25L).coerceIn(2_000L, 6_000L).coerceAtMost(durationMs)
+                                    val newSpan = (oldSpan / zoom.coerceIn(0.6f, 1.6f)).toLong().coerceIn(minSpan, durationMs)
+                                    val anchorFrac = (centroid.x / stripWidthPx).coerceIn(0f, 1f)
+                                    val focusMs = curViewStart + (anchorFrac * oldSpan).toLong()
+                                    val panMs = -(pan.x / stripWidthPx * newSpan).toLong()
+                                    val newStart = (focusMs - (anchorFrac * newSpan).toLong() + panMs)
+                                        .coerceIn(0L, (durationMs - newSpan).coerceAtLeast(0L))
+                                    val newEnd = (newStart + newSpan).coerceAtMost(durationMs)
+                                    viewStartMs = newStart
+                                    viewEndMs = newEnd
+                                    val zoomedNow = newSpan < (durationMs * 0.96f).toLong()
+                                    isZoomed = zoomedNow
+                                    isPinchZoomed = zoomedNow
+                                }
+                                pressed.forEach { if (it.positionChanged()) it.consume() }
+                                continue
+                            }
+
+                            if (wasPinching) continue
+
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) break
 
@@ -328,8 +421,8 @@ fun TimelinePanel(
                                 val px = change.position.x.coerceIn(0f, stripWidthPx)
                                 latestFingerX = px
 
-                                // Any movement > 2.5dp resets the hold-to-zoom timer so slow/normal dragging NEVER accidentally zooms!
-                                if (!curZoomed && abs(px - holdAnchorX) > with(density) { 2.5.dp.toPx() }) {
+                                // Movement > 4dp resets hold-to-zoom timer so normal dragging never accidentally zooms
+                                if (!curZoomed && abs(px - holdAnchorX) > with(density) { 4.dp.toPx() }) {
                                     holdAnchorX = px
                                     scheduleHoldZoom()
                                 }
@@ -337,12 +430,20 @@ fun TimelinePanel(
                                 val ms = xToMs(px)
                                 when (dragTarget) {
                                     1 -> {
-                                        val clamped = ms.coerceIn(0L, (curSelEnd - 100L).coerceAtLeast(0L))
+                                        if (!undoRecordedForDrag) {
+                                            onTrimHandleDragStart()
+                                            undoRecordedForDrag = true
+                                        }
+                                        val clamped = ms.coerceIn(0L, (curSelEnd - 200L).coerceAtLeast(0L))
                                         onUpdateSelection(clamped, curSelEnd)
                                         lastTargetMs = clamped
                                     }
                                     2 -> {
-                                        val clamped = ms.coerceIn((curSelStart + 100L).coerceAtMost(durationMs), durationMs)
+                                        if (!undoRecordedForDrag) {
+                                            onTrimHandleDragStart()
+                                            undoRecordedForDrag = true
+                                        }
+                                        val clamped = ms.coerceIn((curSelStart + 200L).coerceAtMost(durationMs), durationMs)
                                         onUpdateSelection(curSelStart, clamped)
                                         lastTargetMs = clamped
                                     }
@@ -358,12 +459,17 @@ fun TimelinePanel(
                             }
                         }
 
-                        // Release -> render 100% exact frame & return smoothly to full timeline
+                        // Release -> render 100% exact frame & return smoothly if entered via temporary Hold-to-Zoom
                         holdJob?.cancel()
                         edgePanJob?.cancel()
-                        onSeek(lastTargetMs, true)
-                        isZoomed = false
+                        if (!wasPinching) {
+                            onSeek(lastTargetMs, true)
+                        }
+                        if (enteredHoldZoom && !curPinchZoomed) {
+                            isZoomed = false
+                        }
                         isDragging = false
+                        activeDragTarget = -1
                     }
                 }
         ) {
@@ -413,16 +519,18 @@ fun TimelinePanel(
                 fun msToX(ms: Long): Float =
                     padX + ((ms - viewStartMs).toFloat() / viewSpanMs.toFloat()) * usableW
 
-                // Discarded segments tint + cut line
-                for (seg in state.segments) {
-                    val x0 = msToX(seg.startMs).coerceIn(padX, w - padX)
-                    val x1 = msToX(seg.endMs).coerceIn(padX, w - padX)
-                    if (x1 <= x0) continue
-                    if (!seg.keep) {
-                        drawRect(Color(0xC8100406), Offset(x0, topY), Size(x1 - x0, barH))
-                        drawLine(EditorColors.DiscardRed, Offset(x0, topY + barH / 2f), Offset(x1, topY + barH / 2f), 3.dp.toPx())
-                    } else if (seg.startMs > 0L && seg.startMs in viewStartMs..viewEndMs) {
-                        drawLine(EditorColors.KeepGreen, Offset(x0, topY), Offset(x0, botY), 2.dp.toPx())
+                // Discarded segments tint + cut line (shown cleanly in multi-segment mode)
+                if (!state.isDirectTrimMode) {
+                    for (seg in state.segments) {
+                        val x0 = msToX(seg.startMs).coerceIn(padX, w - padX)
+                        val x1 = msToX(seg.endMs).coerceIn(padX, w - padX)
+                        if (x1 <= x0) continue
+                        if (!seg.keep) {
+                            drawRect(Color(0xC8100406), Offset(x0, topY), Size(x1 - x0, barH))
+                            drawLine(EditorColors.DiscardRed, Offset(x0, topY + barH / 2f), Offset(x1, topY + barH / 2f), 3.dp.toPx())
+                        } else if (seg.startMs > 0L && seg.startMs in viewStartMs..viewEndMs) {
+                            drawLine(EditorColors.KeepGreen, Offset(x0, topY), Offset(x0, botY), 2.dp.toPx())
+                        }
                     }
                 }
 
@@ -431,25 +539,25 @@ fun TimelinePanel(
                 val sx0 = sx0Raw.coerceIn(padX, w - padX)
                 val sx1 = sx1Raw.coerceIn(padX, w - padX)
 
-                // Dark veil outside selected region
-                if (sx0 > padX) drawRect(Color(0x99000000), Offset(padX, topY), Size(sx0 - padX, barH))
-                if (sx1 < w - padX) drawRect(Color(0x99000000), Offset(sx1, topY), Size((w - padX) - sx1, barH))
+                // Dark veil outside selected region (exact Galaxy Gallery look!)
+                if (sx0 > padX) drawRect(Color(0xAA000000), Offset(padX, topY), Size(sx0 - padX, barH))
+                if (sx1 < w - padX) drawRect(Color(0xAA000000), Offset(sx1, topY), Size((w - padX) - sx1, barH))
 
-                // Crisp Galaxy-style White/Yellow Trim Frame
+                // Crisp Galaxy-style Yellow Trim Frame
                 val frameColor = EditorColors.TrimYellow
                 val railH = 3.5.dp.toPx()
                 drawRect(frameColor, Offset(sx0, topY), Size((sx1 - sx0).coerceAtLeast(1f), railH))
                 drawRect(frameColor, Offset(sx0, botY - railH), Size((sx1 - sx0).coerceAtLeast(1f), railH))
 
-                // Subtle fine 1-second tick dots along bottom rail ONLY when zoomed in (clean, non-cluttered)
+                // Crisp 0.5s / 1s ruler ticks when zoomed in
                 if (isZoomed) {
-                    val stepMs = 500L
+                    val stepMs = if (viewSpanMs <= 8_000L) 500L else 1000L
                     var t = ((viewStartMs / stepMs) + 1) * stepMs
                     while (t < viewEndMs) {
                         val tx = msToX(t)
                         val isSec = (t % 1000L == 0L)
                         drawLine(
-                            color = Color.White.copy(alpha = if (isSec) 0.85f else 0.35f),
+                            color = Color.White.copy(alpha = if (isSec) 0.85f else 0.40f),
                             start = Offset(tx, botY - (if (isSec) 10.dp.toPx() else 5.dp.toPx())),
                             end = Offset(tx, botY),
                             strokeWidth = if (isSec) 2.dp.toPx() else 1.2.dp.toPx()
@@ -458,28 +566,33 @@ fun TimelinePanel(
                     }
                 }
 
-                // Clean Left & Right Handles (only drawn if visible inside current viewport!)
-                fun drawHandle(edgeX: Float, isLeft: Boolean) {
-                    val hx = if (isLeft) (edgeX - handleVisualW).coerceIn(0f, w - handleVisualW)
-                    else edgeX.coerceIn(0f, w - handleVisualW)
+                // Tactile Left & Right Handles (widen & brighten subtly while grabbed, just like Galaxy Gallery!)
+                fun drawHandle(edgeX: Float, isLeft: Boolean, isActive: Boolean) {
+                    val hw = if (isActive) handleVisualW * 1.18f else handleVisualW
+                    val hx = if (isLeft) (edgeX - hw).coerceIn(0f, w - hw)
+                    else edgeX.coerceIn(0f, w - hw)
                     drawRoundRect(
-                        color = frameColor,
+                        color = if (isActive) Color(0xFFFFE066) else frameColor,
                         topLeft = Offset(hx, topY),
-                        size = Size(handleVisualW, barH),
+                        size = Size(hw, barH),
                         cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
                     )
                     // Single crisp vertical grip line inside handle (Galaxy Gallery style)
-                    val gx = hx + handleVisualW / 2f
+                    val gx = hx + hw / 2f
                     drawLine(
                         color = Color(0xFF1A1A1A),
-                        start = Offset(gx, topY + barH * 0.30f),
-                        end = Offset(gx, topY + barH * 0.70f),
-                        strokeWidth = 2.dp.toPx()
+                        start = Offset(gx, topY + barH * 0.28f),
+                        end = Offset(gx, topY + barH * 0.72f),
+                        strokeWidth = 2.2.dp.toPx()
                     )
                 }
 
-                if (state.selectionStartMs in viewStartMs..viewEndMs) drawHandle(sx0Raw, isLeft = true)
-                if (state.selectionEndMs in viewStartMs..viewEndMs) drawHandle(sx1Raw, isLeft = false)
+                if (state.selectionStartMs in viewStartMs..viewEndMs) {
+                    drawHandle(sx0Raw, isLeft = true, isActive = activeDragTarget == 1)
+                }
+                if (state.selectionEndMs in viewStartMs..viewEndMs) {
+                    drawHandle(sx1Raw, isLeft = false, isActive = activeDragTarget == 2)
+                }
 
                 // Crisp White Playhead Line (extends slightly above & below filmstrip like Galaxy Gallery!)
                 if (state.playheadMs in viewStartMs..viewEndMs) {
@@ -492,7 +605,7 @@ fun TimelinePanel(
 
         Spacer(Modifier.height(10.dp))
 
-        // Primary Cut / Splice / Keep Action Pills
+        // Clean Galaxy One UI Action Bar (simple outer trim needs zero buttons; split/cut right at fingertips)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -501,38 +614,42 @@ fun TimelinePanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             TimelineActionPill(
-                icon = Icons.Rounded.ContentCut,
-                label = "선택 버리고 이어붙이기",
-                tint = EditorColors.DiscardRed,
-                onClick = onCutAndSplice
-            )
-            TimelineActionPill(
-                icon = Icons.Rounded.DeleteSweep,
-                label = "선택만 남기기 (외 버림)",
-                tint = EditorColors.OneUiBlue,
-                onClick = onKeepSelectedOnly
-            )
-            TimelineActionPill(
-                icon = Icons.Rounded.AddCircleOutline,
-                label = "선택 구간 유지 추가",
-                tint = EditorColors.KeepGreen,
-                onClick = onAddKeepSelection
-            )
-            TimelineActionPill(
                 icon = Icons.AutoMirrored.Rounded.CallSplit,
-                label = "현재 위치 분할",
+                label = "분할",
                 tint = EditorColors.TextPrimary,
                 onClick = onSplitAtPlayhead
             )
             TimelineActionPill(
-                icon = Icons.Rounded.RestartAlt,
-                label = "초기화",
-                tint = EditorColors.TextSecondary,
-                onClick = onResetTimeline
+                icon = Icons.Rounded.ContentCut,
+                label = "선택 구간 삭제",
+                tint = EditorColors.DiscardRed,
+                onClick = onCutAndSplice
             )
+            if (!state.isDirectTrimMode) {
+                TimelineActionPill(
+                    icon = Icons.Rounded.DeleteSweep,
+                    label = "선택만 남기기",
+                    tint = EditorColors.OneUiBlue,
+                    onClick = onKeepSelectedOnly
+                )
+                TimelineActionPill(
+                    icon = Icons.Rounded.AddCircleOutline,
+                    label = "유지 추가",
+                    tint = EditorColors.KeepGreen,
+                    onClick = onAddKeepSelection
+                )
+            }
+            if (state.hasTimelineEdits || !state.isDirectTrimMode) {
+                TimelineActionPill(
+                    icon = Icons.Rounded.RestartAlt,
+                    label = "초기화",
+                    tint = EditorColors.TextSecondary,
+                    onClick = onResetTimeline
+                )
+            }
         }
 
-        if (state.segments.size > 1) {
+        if (!state.isDirectTrimMode && state.segments.size > 1) {
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier
@@ -542,7 +659,7 @@ fun TimelinePanel(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("구간 탭(유지/버림):", color = EditorColors.TextMuted, fontSize = 11.sp)
+                Text("구간 탭(유지/삭제):", color = EditorColors.TextMuted, fontSize = 11.sp)
                 state.segments.forEachIndexed { idx, seg ->
                     SegmentChip(index = idx + 1, seg = seg, onClick = { onToggleSegment(seg.id) })
                 }

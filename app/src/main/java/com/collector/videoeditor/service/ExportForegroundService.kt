@@ -269,7 +269,7 @@ class ExportForegroundService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_PROGRESS)
-            .setSmallIcon(R.drawable.ic_launcher_fg)
+            .setSmallIcon(R.drawable.ic_notification_cut)
             .setContentTitle("동영상 저장 중 · $pct%")
             .setContentText("$videoName · $detail")
             .setSubText(prog.stageLabel)
@@ -293,7 +293,7 @@ class ExportForegroundService : Service() {
         val sizeMb = "%.1f MB".format(res.outputSizeBytes / (1024.0 * 1024.0))
         val sec = "%.1f초".format(res.elapsedMs / 1000.0)
         return NotificationCompat.Builder(this, CHANNEL_COMPLETE)
-            .setSmallIcon(R.drawable.ic_launcher_fg)
+            .setSmallIcon(R.drawable.ic_notification_cut)
             .setContentTitle("동영상 저장 완료! ($sizeMb)")
             .setContentText("$videoName · $sec 소요 · 갤러리에 저장됨")
             .setAutoCancel(true)
@@ -303,7 +303,7 @@ class ExportForegroundService : Service() {
 
     private fun buildStatusNotification(title: String, body: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_COMPLETE)
-            .setSmallIcon(R.drawable.ic_launcher_fg)
+            .setSmallIcon(R.drawable.ic_notification_cut)
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
@@ -318,7 +318,7 @@ class ExportForegroundService : Service() {
     private fun acquireWakeLock() {
         try {
             val pm = getSystemService(PowerManager::class.java)
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EasyEdit:BackgroundExport").apply {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EasyCut:BackgroundExport").apply {
                 acquire(2 * 60 * 60 * 1000L) // 2h safety cap
             }
         } catch (_: Exception) {}
@@ -329,6 +329,14 @@ class ExportForegroundService : Service() {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {}
         wakeLock = null
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached (type=$fgsType); cancelling active export safely")
+        activeJob?.cancel()
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onDestroy() {

@@ -3,13 +3,33 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Subtle One UI Blue vertical cut line accent -->
     <path
-        android:fillColor="#111827"
-        android:pathData="M0,0h108v108h-108z" />
+        android:fillColor="#00000000"
+        android:pathData="M57.25,28 L57.25,38 M57.25,70 L57.25,80"
+        android:strokeColor="#3E91FF"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.6" />
+    <!-- Minimalist monoline scissors -->
     <path
-        android:fillColor="#3E91FF"
-        android:pathData="M28,32 L80,32 C84,32 86,34 86,38 L86,70 C86,74 84,76 80,76 L28,76 C24,76 22,74 22,70 L22,38 C22,34 24,32 28,32 Z" />
+        android:fillColor="#00000000"
+        android:pathData="M39.25,34.5 A6.5,6.5 0 1,0 39.25,47.5 A6.5,6.5 0 1,0 39.25,34.5 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M46,44 L68,54 L46,64 Z" />
+        android:fillColor="#00000000"
+        android:pathData="M39.25,60.5 A6.5,6.5 0 1,0 39.25,73.5 A6.5,6.5 0 1,0 39.25,60.5 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M44.25,45.2 L75.25,66 M44.25,62.8 L75.25,42"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
 </vector>

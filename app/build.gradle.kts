@@ -85,6 +85,10 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -118,6 +122,8 @@ dependencies {
     // Media3 ExoPlayer for smooth real-time playback with multi-segment skip preview
     implementation("androidx.media3:media3-exoplayer:1.9.4")
     implementation("androidx.media3:media3-ui:1.9.4")
+    // Media3 Mp4Muxer for lossless B-frame-accurate MP4 stream copy (proper stts + ctts + elst)
+    implementation("androidx.media3:media3-muxer:1.9.4")
 
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

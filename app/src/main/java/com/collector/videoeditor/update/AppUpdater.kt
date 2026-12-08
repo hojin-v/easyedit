@@ -44,7 +44,7 @@ object AppUpdater {
                 connectTimeout = 8_000
                 readTimeout = 8_000
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "EasyEdit/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("User-Agent", "EasyCut/${BuildConfig.VERSION_NAME}")
             }
             if (conn.responseCode != 200) {
                 Log.w(TAG, "GitHub release check HTTP ${conn.responseCode}")
@@ -111,7 +111,7 @@ object AppUpdater {
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val outFile = File(dir, "EasyEdit-v${release.versionName}.apk")
+        val outFile = File(dir, "EasyCut-v${release.versionName}.apk")
         if (outFile.exists()) outFile.delete()
 
         var url = URL(release.apkDownloadUrl)
@@ -124,7 +124,7 @@ object AppUpdater {
                     instanceFollowRedirects = true
                     connectTimeout = 15_000
                     readTimeout = 30_000
-                    setRequestProperty("User-Agent", "EasyEdit/${BuildConfig.VERSION_NAME}")
+                    setRequestProperty("User-Agent", "EasyCut/${BuildConfig.VERSION_NAME}")
                 }
                 val code = conn.responseCode
                 if (code in 301..308) {

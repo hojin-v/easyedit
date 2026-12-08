@@ -5,6 +5,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import com.collector.videoeditor.model.VideoInfo
 import java.io.File
@@ -28,7 +29,8 @@ object VideoProbe {
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val metaBitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0
 
-            var fps = 30f
+            var fps = 0f
+            var videoTrackIndex = -1
             var videoBitrate = 0
             var audioBitrate = 0
             var hasAudio = false
@@ -37,7 +39,8 @@ object VideoProbe {
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("video/")) {
+                if (mime.startsWith("video/") && videoTrackIndex < 0) {
+                    videoTrackIndex = i
                     videoMime = mime
                     if (width == 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) {
                         width = fmt.getInteger(MediaFormat.KEY_WIDTH)
@@ -47,9 +50,9 @@ object VideoProbe {
                     }
                     if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                         fps = try {
-                            fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                            fmt.getFloat(MediaFormat.KEY_FRAME_RATE)
                         } catch (_: Exception) {
-                            try { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) } catch (_: Exception) { 30f }
+                            try { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() } catch (_: Exception) { 0f }
                         }
                     }
                     if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
@@ -61,6 +64,20 @@ object VideoProbe {
                         audioBitrate = fmt.getInteger(MediaFormat.KEY_BIT_RATE)
                     }
                 }
+            }
+
+            // Fallback FPS estimation if container omits KEY_FRAME_RATE (prevents encoder rate-control mismatch!)
+            if (fps !in 10f..240f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && durationMs > 500L) {
+                val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull() ?: 0L
+                if (frameCount > 10L) {
+                    fps = (frameCount * 1000.0 / durationMs.toDouble()).toFloat()
+                }
+            }
+            if (fps !in 10f..240f && videoTrackIndex >= 0) {
+                fps = estimateFpsFromSamples(extractor, videoTrackIndex)
+            }
+            if (fps !in 10f..240f) {
+                fps = 30f
             }
 
             // Compute exact file size & display name
@@ -90,17 +107,18 @@ object VideoProbe {
                 audioBitrate = 160_000
             }
 
-            // Derive true video bitrate accurately from actual file size so we NEVER bloat file size on export!
+            // Derive true video bitrate accurately from actual file size so we NEVER bloat file size or misestimate!
             val totalAvgBps = if (durationMs > 500 && fileSizeBytes > 0) {
                 ((fileSizeBytes * 8.0) / (durationMs / 1000.0)).toInt()
             } else {
                 metaBitrate
             }
+            val derivedVideoBps = (totalAvgBps - audioBitrate).coerceAtLeast(500_000)
             if (videoBitrate <= 0) {
-                videoBitrate = (totalAvgBps - audioBitrate).coerceAtLeast(500_000)
-            } else if (totalAvgBps > 0 && videoBitrate > totalAvgBps * 1.15) {
-                // Guard against inflated container metadata bitrate
-                videoBitrate = (totalAvgBps - audioBitrate).coerceAtLeast(500_000)
+                videoBitrate = derivedVideoBps
+            } else if (totalAvgBps > 0 && (videoBitrate > totalAvgBps * 1.15 || videoBitrate < derivedVideoBps * 0.65)) {
+                // Guard against inflated or stale container metadata bitrate
+                videoBitrate = derivedVideoBps
             }
 
             return VideoInfo(
@@ -111,7 +129,7 @@ object VideoProbe {
                 width = width.coerceAtLeast(16),
                 height = height.coerceAtLeast(16),
                 rotation = rotation,
-                fps = fps.coerceIn(10f, 120f),
+                fps = fps.coerceIn(10f, 240f),
                 videoBitrateBps = videoBitrate,
                 audioBitrateBps = audioBitrate,
                 fileSizeBytes = fileSizeBytes,
@@ -121,6 +139,28 @@ object VideoProbe {
         } finally {
             try { retriever.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun estimateFpsFromSamples(extractor: MediaExtractor, videoTrackIndex: Int): Float {
+        return try {
+            extractor.selectTrack(videoTrackIndex)
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val ptsList = ArrayList<Long>(36)
+            for (i in 0 until 36) {
+                val ts = extractor.sampleTime
+                if (ts < 0L) break
+                ptsList.add(ts)
+                if (!extractor.advance()) break
+            }
+            if (ptsList.size < 4) return 30f
+            // Sort PTS so B-frame reordering does not distort frame delta measurement
+            ptsList.sort()
+            val spanUs = ptsList.last() - ptsList.first()
+            if (spanUs <= 0L) return 30f
+            (((ptsList.size - 1) * 1_000_000.0) / spanUs.toDouble()).toFloat()
+        } catch (_: Exception) {
+            30f
         }
     }
 }

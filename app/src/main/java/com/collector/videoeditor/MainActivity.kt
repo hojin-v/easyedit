@@ -59,17 +59,28 @@ class MainActivity : ComponentActivity() {
                     Manifest.permission.READ_EXTERNAL_STORAGE
                 }
 
-                var hasPermission by remember {
-                    mutableStateOf(
-                        ContextCompat.checkSelfPermission(this, readPerm) == PackageManager.PERMISSION_GRANTED
-                    )
+                fun checkMediaPermission(): Boolean {
+                    if (ContextCompat.checkSelfPermission(this, readPerm) == PackageManager.PERMISSION_GRANTED) {
+                        return true
+                    }
+                    // Android 14-16 (API 34+): user selected "Limited access (selected videos)"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        return true
+                    }
+                    return false
                 }
+
+                var hasPermission by remember { mutableStateOf(checkMediaPermission()) }
 
                 val permLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) { results ->
                     hasPermission = results[readPerm] == true ||
-                        ContextCompat.checkSelfPermission(this, readPerm) == PackageManager.PERMISSION_GRANTED
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                            results[Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED] == true) ||
+                        checkMediaPermission()
                 }
 
                 val docPickerLauncher = rememberLauncherForActivityResult(
@@ -109,7 +120,12 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     val perms = mutableListOf<String>()
-                    if (!hasPermission) perms.add(readPerm)
+                    if (!hasPermission) {
+                        perms.add(readPerm)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            perms.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                        }
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     ) {
@@ -148,7 +164,14 @@ class MainActivity : ComponentActivity() {
                             onCancelBgExport = { ExportJobManager.cancelExport(this@MainActivity) },
                             onCheckUpdate = { triggerUpdateCheck(manual = true) },
                             onOpenUpdateDialog = { showUpdateDialog = true },
-                            onRequestPermission = { permLauncher.launch(arrayOf(readPerm)) },
+                            onRequestPermission = {
+                                val req = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                    arrayOf(readPerm, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                                } else {
+                                    arrayOf(readPerm)
+                                }
+                                permLauncher.launch(req)
+                            },
                             onPickSystemFile = { docPickerLauncher.launch(arrayOf("video/*")) },
                             onVideoSelected = { uri, path -> viewModel.loadVideo(uri, path) }
                         )

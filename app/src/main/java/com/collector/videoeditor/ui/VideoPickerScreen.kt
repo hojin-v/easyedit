@@ -82,7 +82,7 @@ fun VideoPickerScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "EasyEdit",
+                    text = "EasyCut",
                     color = EditorColors.TextPrimary,
                     fontSize = 26.sp,
                     fontWeight = FontWeight.Bold

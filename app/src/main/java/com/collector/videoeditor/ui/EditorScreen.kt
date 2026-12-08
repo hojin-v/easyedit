@@ -5,12 +5,16 @@ import android.os.Handler
 import android.os.Looper
 import android.view.TextureView
 import android.view.ViewGroup
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -251,11 +255,11 @@ fun EditorScreen(
     }
 
     // Whenever switching away from Timeline tab or modifying segments, snap ExoPlayer into a kept segment immediately!
-    LaunchedEffect(state.activeTab, state.segments) {
-        if (state.activeTab != EditorTab.TIMELINE && state.segments.isNotEmpty()) {
+    LaunchedEffect(state.activeTab, state.effectiveSegments) {
+        if (state.activeTab != EditorTab.TIMELINE && state.effectiveSegments.isNotEmpty()) {
             val curPos = exoPlayer.currentPosition
-            if (!EditedTimelineMapper.isInKeptSegment(state.segments, curPos)) {
-                val snapped = EditedTimelineMapper.nearestKeptSourceMs(state.segments, curPos)
+            if (!EditedTimelineMapper.isInKeptSegment(state.effectiveSegments, curPos)) {
+                val snapped = EditedTimelineMapper.nearestKeptSourceMs(state.effectiveSegments, curPos)
                 exoPlayer.setSeekParameters(SeekParameters.EXACT)
                 exoPlayer.seekTo(snapped)
                 viewModel.setPlayheadMs(snapped)
@@ -263,8 +267,8 @@ fun EditorScreen(
         }
     }
 
-    // Real-time playhead polling + tight lookahead skip over discarded segments during playback
-    val currentSegments by rememberUpdatedState(state.segments)
+    // Real-time playhead polling + tight lookahead skip over discarded/trimmed-out regions (exact Galaxy Gallery behavior!)
+    val currentSegments by rememberUpdatedState(state.effectiveSegments)
     LaunchedEffect(exoPlayer) {
         while (true) {
             if (exoPlayer.isPlaying) {
@@ -291,6 +295,43 @@ fun EditorScreen(
                 }
             }
             delay(30L)
+        }
+    }
+
+    // Brief Galaxy Gallery-style Play/Pause pulse indicator when tapping video preview
+    var tapPulseVisible by remember { mutableStateOf(false) }
+    var tapPulsePlaying by remember { mutableStateOf(false) }
+    var tapPulseJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    fun togglePlayPause(showTapPulse: Boolean = false) {
+        val segs = viewModel.uiState.value.effectiveSegments
+        if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+            if (showTapPulse) {
+                tapPulsePlaying = false
+                tapPulseVisible = true
+                tapPulseJob?.cancel()
+                tapPulseJob = scrubberScope.launch { delay(550L); tapPulseVisible = false }
+            }
+        } else {
+            val pos = exoPlayer.currentPosition
+            val inKept = segs.any { it.keep && pos >= it.startMs && pos < (it.endMs - 50L) }
+            if (!inKept) {
+                val target = segs.firstOrNull { it.keep && it.startMs >= pos }
+                    ?: segs.firstOrNull { it.keep }
+                if (target != null) {
+                    exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                    exoPlayer.seekTo(target.startMs)
+                    viewModel.setPlayheadMs(target.startMs)
+                }
+            }
+            exoPlayer.play()
+            if (showTapPulse) {
+                tapPulsePlaying = true
+                tapPulseVisible = true
+                tapPulseJob?.cancel()
+                tapPulseJob = scrubberScope.launch { delay(550L); tapPulseVisible = false }
+            }
         }
     }
 
@@ -401,6 +442,8 @@ fun EditorScreen(
             var vpH by remember { mutableFloatStateOf(1f) }
 
             // Viewport container smoothly animates aspect ratio & clips unselected outer areas when cropped!
+            val canTapToTogglePlay = state.activeTab == EditorTab.TIMELINE ||
+                (state.activeTab == EditorTab.WATERMARK && !state.isDrawingWatermarkBox)
             Box(
                 modifier = Modifier
                     .aspectRatio(targetViewportAspect)
@@ -411,6 +454,14 @@ fun EditorScreen(
                         vpW = it.width.toFloat().coerceAtLeast(1f)
                         vpH = it.height.toFloat().coerceAtLeast(1f)
                     }
+                    .then(
+                        if (canTapToTogglePlay) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { togglePlayPause(showTapPulse = true) }
+                        } else Modifier
+                    )
             ) {
                 // Exact mathematical zoom & pan transform so cropped region fills 100% of viewport when zoomAnim == 1f!
                 val c = state.cropRect
@@ -501,6 +552,29 @@ fun EditorScreen(
                         onManualBoxChange = viewModel::updateManualBoxRect
                     )
                 }
+
+                // Brief Galaxy Gallery-style Play/Pause tap pulse (100% invisible when idle)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = tapPulseVisible,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x99000000)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (tapPulsePlaying) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -515,7 +589,7 @@ fun EditorScreen(
             // Discarded segments from Timeline editing are completely skipped!
             if (state.activeTab != EditorTab.TIMELINE) {
                 val editedDurMs = state.totalKeptDurationMs.coerceAtLeast(1L)
-                val curEditedMs = EditedTimelineMapper.sourceToEditedMs(state.segments, state.playheadMs)
+                val curEditedMs = EditedTimelineMapper.sourceToEditedMs(state.effectiveSegments, state.playheadMs)
                     .coerceIn(0L, editedDurMs)
                 var latestScrubSourceMs by remember { mutableLongStateOf(state.playheadMs) }
                 Row(
@@ -533,8 +607,9 @@ fun EditorScreen(
                             .background(EditorColors.CardElevated)
                             .clickable {
                                 val st = viewModel.uiState.value
-                                val curEd = EditedTimelineMapper.sourceToEditedMs(st.segments, st.playheadMs)
-                                val targetSrc = EditedTimelineMapper.editedToSourceMs(st.segments, (curEd - 1000L).coerceAtLeast(0L))
+                                val segs = st.effectiveSegments
+                                val curEd = EditedTimelineMapper.sourceToEditedMs(segs, st.playheadMs)
+                                val targetSrc = EditedTimelineMapper.editedToSourceMs(segs, (curEd - 1000L).coerceAtLeast(0L))
                                 latestScrubSourceMs = targetSrc
                                 seekTo(targetSrc, true)
                             }
@@ -545,7 +620,7 @@ fun EditorScreen(
                         onValueChange = {
                             val st = viewModel.uiState.value
                             val edMs = it.toLong().coerceIn(0L, editedDurMs)
-                            val srcMs = EditedTimelineMapper.editedToSourceMs(st.segments, edMs)
+                            val srcMs = EditedTimelineMapper.editedToSourceMs(st.effectiveSegments, edMs)
                             latestScrubSourceMs = srcMs
                             seekTo(srcMs, false)
                         },
@@ -568,8 +643,9 @@ fun EditorScreen(
                             .background(EditorColors.CardElevated)
                             .clickable {
                                 val st = viewModel.uiState.value
-                                val curEd = EditedTimelineMapper.sourceToEditedMs(st.segments, st.playheadMs)
-                                val targetSrc = EditedTimelineMapper.editedToSourceMs(st.segments, (curEd + 1000L).coerceAtMost(editedDurMs))
+                                val segs = st.effectiveSegments
+                                val curEd = EditedTimelineMapper.sourceToEditedMs(segs, st.playheadMs)
+                                val targetSrc = EditedTimelineMapper.editedToSourceMs(segs, (curEd + 1000L).coerceAtMost(editedDurMs))
                                 latestScrubSourceMs = targetSrc
                                 seekTo(targetSrc, true)
                             }
@@ -591,23 +667,7 @@ fun EditorScreen(
                             .size(36.dp)
                             .clip(CircleShape)
                             .background(EditorColors.CardElevated)
-                            .clickable {
-                                if (exoPlayer.isPlaying) {
-                                    exoPlayer.pause()
-                                } else {
-                                    val pos = exoPlayer.currentPosition
-                                    val inKept = state.segments.any { it.keep && pos >= it.startMs && pos < (it.endMs - 40L) }
-                                    if (!inKept) {
-                                        val target = state.segments.firstOrNull { it.keep && it.startMs >= pos }
-                                            ?: state.segments.firstOrNull { it.keep }
-                                        if (target != null) {
-                                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                                            exoPlayer.seekTo(target.startMs)
-                                        }
-                                    }
-                                    exoPlayer.play()
-                                }
-                            },
+                            .clickable { togglePlayPause(showTapPulse = false) },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -621,7 +681,7 @@ fun EditorScreen(
                     val displayCurMs = if (state.activeTab == EditorTab.TIMELINE) {
                         state.playheadMs
                     } else {
-                        EditedTimelineMapper.sourceToEditedMs(state.segments, state.playheadMs)
+                        EditedTimelineMapper.sourceToEditedMs(state.effectiveSegments, state.playheadMs)
                     }
                     val displayTotMs = if (state.activeTab == EditorTab.TIMELINE) {
                         video.durationMs
@@ -652,9 +712,9 @@ fun EditorScreen(
                             Text("크롭 적용", color = EditorColors.OneUiBlue, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    val discCount = state.segments.count { !it.keep }
+                    val discCount = state.effectiveSegments.count { !it.keep }
                     Text(
-                        text = "결과 ${formatTimeMs(state.totalKeptDurationMs)}" + if (discCount > 0) " (${discCount}곳 제거)" else "",
+                        text = "결과 ${formatTimeMs(state.totalKeptDurationMs)}" + if (discCount > 0 && !state.isDirectTrimMode) " (${discCount}곳 제거)" else "",
                         color = EditorColors.KeepGreen,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
@@ -668,6 +728,7 @@ fun EditorScreen(
             EditorTab.TIMELINE -> TimelinePanel(
                 state = state,
                 onSeek = seekTo,
+                onTrimHandleDragStart = viewModel::recordTrimHandleUndo,
                 onUpdateSelection = viewModel::updateSelectionRange,
                 onKeepSelectedOnly = viewModel::keepSelectedDiscardOutside,
                 onCutAndSplice = viewModel::cutSelectedAndSpliceRemaining,
@@ -727,7 +788,7 @@ fun EditorScreen(
                 icon = Icons.Rounded.ContentCut,
                 label = EditorTab.TIMELINE.labelKo,
                 selected = state.activeTab == EditorTab.TIMELINE,
-                badgeCount = state.segments.count { !it.keep },
+                badgeCount = state.effectiveSegments.count { !it.keep },
                 onClick = { viewModel.setActiveTab(EditorTab.TIMELINE) }
             )
             EditorModeTabItem(

@@ -35,6 +35,9 @@ import java.util.concurrent.atomic.AtomicLong
 
 private data class EditSnapshot(
     val segments: List<TimelineSegment>,
+    val selectionStartMs: Long,
+    val selectionEndMs: Long,
+    val isDirectTrimMode: Boolean,
     val cropRect: CropRect,
     val aspectPreset: AspectRatioPreset,
     val watermarks: List<WatermarkTrack>
@@ -54,6 +57,7 @@ data class EditorUiState(
     val segments: List<TimelineSegment> = emptyList(),
     val selectionStartMs: Long = 0L,
     val selectionEndMs: Long = 0L,
+    val isDirectTrimMode: Boolean = true,
 
     // Crop state
     val aspectPreset: AspectRatioPreset = AspectRatioPreset.ORIGINAL,
@@ -79,7 +83,26 @@ data class EditorUiState(
     val exportProgress: ExportProgress = ExportProgress(),
     val exportResult: ExportResult? = null
 ) {
-    val totalKeptDurationMs: Long get() = EditedTimelineMapper.totalKeptDurationMs(segments)
+    /**
+     * Effective timeline segments reflecting live yellow trim handles in direct-trim mode
+     * (exact Samsung Galaxy Gallery behavior: playback, duration, and save immediately match the handles!).
+     */
+    val effectiveSegments: List<TimelineSegment>
+        get() {
+            val dur = video?.durationMs ?: return segments
+            if (!isDirectTrimMode || dur <= 0L) return segments
+            val selS = selectionStartMs.coerceIn(0L, dur)
+            val selE = selectionEndMs.coerceIn(selS, dur)
+            if (selS <= 100L && selE >= dur - 100L) return segments
+            val out = ArrayList<TimelineSegment>(3)
+            if (selS > 100L) out.add(TimelineSegment(-1L, 0L, selS, keep = false))
+            out.add(TimelineSegment(-2L, selS, selE, keep = true))
+            if (dur - selE > 100L) out.add(TimelineSegment(-3L, selE, dur, keep = false))
+            return out
+        }
+
+    val totalKeptDurationMs: Long get() = EditedTimelineMapper.totalKeptDurationMs(effectiveSegments)
+    val hasTimelineEdits: Boolean get() = effectiveSegments.any { !it.keep }
     val hasActiveWatermarks: Boolean get() = watermarks.any { it.enabled }
     val canStreamCopy: Boolean get() = cropRect.isFullFrame() && !hasActiveWatermarks
 }
@@ -140,6 +163,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     segments = listOf(initialSeg),
                     selectionStartMs = 0L,
                     selectionEndMs = info.durationMs,
+                    isDirectTrimMode = true,
                     exportConfig = ExportConfig(losslessStreamCopy = true, matchSourceBitrate = true)
                 )
                 launch {
@@ -164,15 +188,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
      * If user dragged the yellow trim handles on an untrimmed timeline and switched tabs or opened Save
      * (just like Samsung Galaxy Gallery), automatically commit [selectionStartMs..selectionEndMs] as the kept range!
      */
+    /**
+     * Commits live yellow trim handle bounds into concrete [segments] when transitioning to
+     * Crop/Watermark/Save while keeping [isDirectTrimMode] intact so re-dragging handles later stays seamless.
+     */
     private fun commitPendingTrimIfNeeded() {
         val st = _uiState.value
         val dur = st.video?.durationMs ?: return
-        val isUntrimmedSingle = st.segments.size == 1 && st.segments[0].keep &&
-            st.segments[0].startMs <= 100L && st.segments[0].endMs >= dur - 100L
-        val handlesMoved = st.selectionStartMs > 250L || st.selectionEndMs < dur - 250L
-        if (isUntrimmedSingle && handlesMoved) {
-            keepSelectedDiscardOutside()
+        if (!st.isDirectTrimMode) return
+        val selS = st.selectionStartMs.coerceIn(0L, dur)
+        val selE = st.selectionEndMs.coerceIn(selS, dur)
+        if (selE - selS < 200L) return
+
+        val newSegs = ArrayList<TimelineSegment>(3)
+        if (selS > 100L) {
+            newSegs.add(TimelineSegment(segIdGen.getAndIncrement(), 0L, selS, keep = false))
         }
+        newSegs.add(TimelineSegment(segIdGen.getAndIncrement(), selS, selE, keep = true))
+        if (dur - selE > 100L) {
+            newSegs.add(TimelineSegment(segIdGen.getAndIncrement(), selE, dur, keep = false))
+        }
+        val merged = mergeAdjacent(newSegs)
+        val snapped = if (st.playheadMs in selS..selE) st.playheadMs else selS
+        _uiState.update { it.copy(segments = merged, playheadMs = snapped) }
     }
 
     fun setActiveTab(tab: EditorTab) {
@@ -205,10 +243,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun pushUndo() {
         val st = _uiState.value
-        undoStack.addLast(EditSnapshot(st.segments, st.cropRect, st.aspectPreset, st.watermarks))
+        undoStack.addLast(
+            EditSnapshot(
+                segments = st.segments,
+                selectionStartMs = st.selectionStartMs,
+                selectionEndMs = st.selectionEndMs,
+                isDirectTrimMode = st.isDirectTrimMode,
+                cropRect = st.cropRect,
+                aspectPreset = st.aspectPreset,
+                watermarks = st.watermarks
+            )
+        )
         if (undoStack.size > 25) undoStack.removeFirst()
         redoStack.clear()
         syncUndoFlags()
+    }
+
+    fun recordTrimHandleUndo() {
+        pushUndo()
     }
 
     private fun syncUndoFlags() {
@@ -218,10 +270,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun undo() {
         val snap = undoStack.removeLastOrNull() ?: return
         val cur = _uiState.value
-        redoStack.addLast(EditSnapshot(cur.segments, cur.cropRect, cur.aspectPreset, cur.watermarks))
+        redoStack.addLast(
+            EditSnapshot(
+                segments = cur.segments,
+                selectionStartMs = cur.selectionStartMs,
+                selectionEndMs = cur.selectionEndMs,
+                isDirectTrimMode = cur.isDirectTrimMode,
+                cropRect = cur.cropRect,
+                aspectPreset = cur.aspectPreset,
+                watermarks = cur.watermarks
+            )
+        )
         _uiState.update {
             it.copy(
                 segments = snap.segments,
+                selectionStartMs = snap.selectionStartMs,
+                selectionEndMs = snap.selectionEndMs,
+                isDirectTrimMode = snap.isDirectTrimMode,
                 cropRect = snap.cropRect,
                 aspectPreset = snap.aspectPreset,
                 watermarks = snap.watermarks,
@@ -234,10 +299,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun redo() {
         val snap = redoStack.removeLastOrNull() ?: return
         val cur = _uiState.value
-        undoStack.addLast(EditSnapshot(cur.segments, cur.cropRect, cur.aspectPreset, cur.watermarks))
+        undoStack.addLast(
+            EditSnapshot(
+                segments = cur.segments,
+                selectionStartMs = cur.selectionStartMs,
+                selectionEndMs = cur.selectionEndMs,
+                isDirectTrimMode = cur.isDirectTrimMode,
+                cropRect = cur.cropRect,
+                aspectPreset = cur.aspectPreset,
+                watermarks = cur.watermarks
+            )
+        )
         _uiState.update {
             it.copy(
                 segments = snap.segments,
+                selectionStartMs = snap.selectionStartMs,
+                selectionEndMs = snap.selectionEndMs,
+                isDirectTrimMode = snap.isDirectTrimMode,
                 cropRect = snap.cropRect,
                 aspectPreset = snap.aspectPreset,
                 watermarks = snap.watermarks,
@@ -274,7 +352,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         val merged = mergeAdjacent(newSegs)
         val snapped = if (st.playheadMs in selS..selE) st.playheadMs else selS
-        _uiState.update { it.copy(segments = merged, playheadMs = snapped) }
+        _uiState.update { it.copy(segments = merged, isDirectTrimMode = true, playheadMs = snapped) }
     }
 
     fun cutSelectedAndSpliceRemaining() {
@@ -284,7 +362,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val selE = st.selectionEndMs.coerceIn(selS, dur)
         if (selE - selS < 200L) return
 
-        val split = splitSegmentsByRange(st.segments, selS, selE, markInsideKeep = false)
+        val baseSegs = st.effectiveSegments
+        val split = splitSegmentsByRange(baseSegs, selS, selE, markInsideKeep = false)
         if (split.filter { it.keep }.sumOf { it.durationMs } < 200L) {
             _uiState.update { it.copy(errorMessage = "최소 1개 이상의 유지 구간이 필요합니다.") }
             return
@@ -296,6 +375,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 segments = merged,
+                isDirectTrimMode = false,
                 playheadMs = if (it.playheadMs in selS..selE) nextKeepStart else it.playheadMs
             )
         }
@@ -309,17 +389,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (selE - selS < 200L) return
 
         pushUndo()
-        val updated = splitSegmentsByRange(st.segments, selS, selE, markInsideKeep = true)
-        _uiState.update { it.copy(segments = mergeAdjacent(updated)) }
+        val updated = splitSegmentsByRange(st.effectiveSegments, selS, selE, markInsideKeep = true)
+        _uiState.update { it.copy(segments = mergeAdjacent(updated), isDirectTrimMode = false) }
     }
 
     fun splitAtPlayhead() {
         val st = _uiState.value
         val t = st.playheadMs
-        val target = st.segments.firstOrNull { t > it.startMs + 150L && t < it.endMs - 150L } ?: return
+        val baseSegs = st.effectiveSegments.map { seg ->
+            if (seg.id < 0L) seg.copy(id = segIdGen.getAndIncrement()) else seg
+        }
+        val target = baseSegs.firstOrNull { t > it.startMs + 150L && t < it.endMs - 150L } ?: return
         pushUndo()
         val out = ArrayList<TimelineSegment>()
-        for (seg in st.segments) {
+        for (seg in baseSegs) {
             if (seg.id == target.id) {
                 out.add(TimelineSegment(segIdGen.getAndIncrement(), seg.startMs, t, seg.keep))
                 out.add(TimelineSegment(segIdGen.getAndIncrement(), t, seg.endMs, seg.keep))
@@ -327,7 +410,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 out.add(seg)
             }
         }
-        _uiState.update { it.copy(segments = out) }
+        _uiState.update { it.copy(segments = out, isDirectTrimMode = false) }
     }
 
     fun toggleSegmentKeep(segId: Long) {
@@ -340,7 +423,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         pushUndo()
-        _uiState.update { it.copy(segments = candidate) }
+        _uiState.update { it.copy(segments = candidate, isDirectTrimMode = false) }
     }
 
     fun resetTimeline() {
@@ -350,7 +433,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 segments = listOf(TimelineSegment(segIdGen.getAndIncrement(), 0L, dur, keep = true)),
                 selectionStartMs = 0L,
-                selectionEndMs = dur
+                selectionEndMs = dur,
+                isDirectTrimMode = true
             )
         }
     }
@@ -619,6 +703,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startExport() {
+        commitPendingTrimIfNeeded()
         val st = _uiState.value
         val video = st.video ?: return
         if (ExportJobManager.state.value.isExporting) return
@@ -633,7 +718,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             getApplication(),
             ExportRequest(
                 video = video,
-                segments = st.segments,
+                segments = st.effectiveSegments,
                 crop = st.cropRect,
                 watermarks = st.watermarks,
                 config = finalConfig

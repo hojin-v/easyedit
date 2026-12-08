@@ -57,6 +57,7 @@ fun CropOverlayBox(
 ) {
     var boxW by remember { mutableFloatStateOf(1f) }
     var boxH by remember { mutableFloatStateOf(1f) }
+    var isActivelyTransforming by remember { mutableStateOf(false) }
     val curCrop by rememberUpdatedState(cropRect)
     val curPreset by rememberUpdatedState(aspectPreset)
     val curZoomed by rememberUpdatedState(isZoomedPreview)
@@ -107,7 +108,8 @@ fun CropOverlayBox(
                     var lastSinglePos = startPos
                     val isHandleDrag = activeHandle != 5
 
-                    // Reveal full uncropped context while actively dragging a corner/edge handle
+                    // Reveal full uncropped context & rule-of-thirds grid while actively dragging/pinching (Galaxy Gallery feel!)
+                    isActivelyTransforming = true
                     if (isHandleDrag) {
                         onInteractingChanged(true)
                     }
@@ -277,7 +279,8 @@ fun CropOverlayBox(
                         }
                     }
 
-                    // Release -> smoothly zoom preview into selected crop region (hiding unselected outer areas!)
+                    // Release -> hide grid & smoothly zoom preview into selected crop region (exact Galaxy Gallery feel!)
+                    isActivelyTransforming = false
                     onInteractingChanged(false)
                 }
             }
@@ -298,12 +301,14 @@ fun CropOverlayBox(
                 drawRect(veil, Offset(r, t), Size(size.width - r, ch))
             }
 
-            // Rule-of-thirds grid lines
-            val gridColor = Color.White.copy(alpha = if (isZoomedPreview) 0.25f else 0.42f)
-            drawLine(gridColor, Offset(l + cw / 3f, t), Offset(l + cw / 3f, b), 1.5f)
-            drawLine(gridColor, Offset(l + 2f * cw / 3f, t), Offset(l + 2f * cw / 3f, b), 1.5f)
-            drawLine(gridColor, Offset(l, t + ch / 3f), Offset(r, t + ch / 3f), 1.5f)
-            drawLine(gridColor, Offset(l, t + 2f * ch / 3f), Offset(r, t + 2f * ch / 3f), 1.5f)
+            // Rule-of-thirds grid lines fade in dynamically while adjusting (exact Galaxy Gallery style!)
+            if (isActivelyTransforming || !isZoomedPreview) {
+                val gridColor = Color.White.copy(alpha = if (isActivelyTransforming) 0.45f else 0.28f)
+                drawLine(gridColor, Offset(l + cw / 3f, t), Offset(l + cw / 3f, b), 1.5f)
+                drawLine(gridColor, Offset(l + 2f * cw / 3f, t), Offset(l + 2f * cw / 3f, b), 1.5f)
+                drawLine(gridColor, Offset(l, t + ch / 3f), Offset(r, t + ch / 3f), 1.5f)
+                drawLine(gridColor, Offset(l, t + 2f * ch / 3f), Offset(r, t + 2f * ch / 3f), 1.5f)
+            }
 
             // Outer border
             drawLine(Color.White, Offset(l, t), Offset(r, t), 3f)

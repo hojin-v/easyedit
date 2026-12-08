@@ -1,4 +1,4 @@
-name: Auto Build & Release EasyEdit APK
+name: Auto Build & Release EasyCut APK
 
 on:
   push:
@@ -91,17 +91,17 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
           mkdir -p release_out
-          cp app/build/outputs/apk/release/app-release.apk "release_out/EasyEdit-v${APP_VERSION_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "release_out/EasyCut-v${APP_VERSION_NAME}.apk"
           ls -lh release_out/
 
       - name: Create GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag_name }}
-          name: EasyEdit v${{ steps.ver.outputs.version_name }} (${{ steps.ver.outputs.build_date }})
+          name: EasyCut v${{ steps.ver.outputs.version_name }} (${{ steps.ver.outputs.build_date }})
           make_latest: true
           body: |
-            ## EasyEdit v${{ steps.ver.outputs.version_name }}
+            ## EasyCut v${{ steps.ver.outputs.version_name }}
             - **versionCode**: ${{ steps.ver.outputs.version_code }}
             - **갱신일**: ${{ steps.ver.outputs.build_date }}
             - **최신 변경**: ${{ steps.ver.outputs.last_commit }}
@@ -109,4 +109,4 @@ jobs:
             ### 최근 변경 내역
             ${{ steps.ver.outputs.recent_log }}
           files: |
-            release_out/EasyEdit-v${{ steps.ver.outputs.version_name }}.apk
+            release_out/EasyCut-v${{ steps.ver.outputs.version_name }}.apk

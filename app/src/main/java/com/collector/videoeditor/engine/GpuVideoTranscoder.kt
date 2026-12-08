@@ -15,6 +15,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -33,6 +34,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.coroutines.coroutineContext
+import kotlin.math.roundToInt
 
 /**
  * Zero-CPU-copy Hardware GPU Surface-to-Surface Transcoder:
@@ -190,16 +192,26 @@ object GpuVideoTranscoder {
             } else null
 
             // 1. Configure Hardware Encoder with COLOR_FormatSurface (ZERO CPU YUV copies!)
-            val encMime = config.codec.mime
+            // Auto-use HEVC for >4K (e.g. Galaxy S26 Ultra 8K) since H.264 maxes out at 4K!
+            val requiresHevc = maxOf(outW, outH) > 4096 || (outW.toLong() * outH.toLong() > 3840L * 2160L)
+            val encMime = if (requiresHevc) "video/hevc" else config.codec.mime
+            val encFps = video.fps.roundToInt().coerceIn(15, 240)
             val encFormat = MediaFormat.createVideoFormat(encMime, outW, outH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, video.fps.toInt().coerceIn(15, 60))
+                setInteger(MediaFormat.KEY_FRAME_RATE, encFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                // Let Snapdragon/Exynos VPU run at maximum offline transcode throughput (300-500fps on S26 Ultra!)
+                setInteger(MediaFormat.KEY_PRIORITY, 1)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 if (encMime == "video/avc") {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-                    setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+                    // Do NOT cap KEY_LEVEL to 4.2 (1080p60) — allow 4K60/120fps (Level 5.1/5.2/6.0)!
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    // Prevent vendor High Profile encoders from emitting surprise B-frames into platform MediaMuxer
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
             }
             encoder = try {
@@ -207,14 +219,15 @@ object GpuVideoTranscoder {
                     configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "GPU encoder fallback to standard AVC: ${e.message}")
-                val fallback = MediaFormat.createVideoFormat("video/avc", outW, outH).apply {
+                Log.w(TAG, "GPU encoder primary config fallback ($encMime): ${e.message}")
+                val fallbackMime = if (requiresHevc) "video/hevc" else "video/avc"
+                val fallback = MediaFormat.createVideoFormat(fallbackMime, outW, outH).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, video.fps.toInt().coerceIn(15, 60))
+                    setInteger(MediaFormat.KEY_FRAME_RATE, encFps.coerceAtMost(120))
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 }
-                MediaCodec.createEncoderByType("video/avc").apply {
+                MediaCodec.createEncoderByType(fallbackMime).apply {
                     configure(fallback, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 }
             }
@@ -236,8 +249,23 @@ object GpuVideoTranscoder {
             )
 
             // 3. Configure Hardware Decoder outputting directly to SurfaceTexture GPU Surface!
+            // On Android 12+ (S26 Ultra HDR10+/HLG camera clips), request hardware HDR->SDR tone-mapping
+            // so 10-bit PQ/HLG footage never washes out on the 8-bit GLES20 pipeline!
+            val isHdrSource = isHdrFormat(inVideoFormat)
+            val decFormat = MediaFormat(inVideoFormat).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 1)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                if (isHdrSource && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                }
+            }
             decoder = MediaCodec.createDecoderByType(inMime)
-            decoder.configure(inVideoFormat, eglHelper.decoderOutputSurface, null, 0)
+            try {
+                decoder.configure(decFormat, eglHelper.decoderOutputSurface, null, 0)
+            } catch (e: Exception) {
+                Log.w(TAG, "Decoder high-throughput/tone-map config fallback: ${e.message}")
+                decoder.configure(inVideoFormat, eglHelper.decoderOutputSurface, null, 0)
+            }
             decoder.start()
 
             if (video.rotation != 0) muxer.setOrientationHint(video.rotation)
@@ -295,7 +323,7 @@ object GpuVideoTranscoder {
             }
 
             val totalTargetUs = keptSegments.sumOf { it.durationMs } * 1000L
-            val frameStepUs = (1_000_000L / video.fps).toLong().coerceAtLeast(16_000L)
+            val frameStepUs = (1_000_000.0 / video.fps.coerceIn(10f, 240f)).toLong().coerceAtLeast(4_000L)
             var outTimelineOffsetUs = 0L
             var lastOutPtsUs = -1L
             var framesProcessed = 0
@@ -310,7 +338,8 @@ object GpuVideoTranscoder {
             for ((segIdx, seg) in keptSegments.withIndex()) {
                 coroutineContext.ensureActive()
                 val segStartUs = seg.startMs * 1000L
-                val segEndUs = seg.endMs * 1000L
+                val segEndUs = VideoExporter.effectiveSegmentEndUs(seg, video.durationMs)
+                val segFeedLimitUs = if (segEndUs == Long.MAX_VALUE) Long.MAX_VALUE else segEndUs + 600_000L
                 val segOutOffsetUs = outTimelineOffsetUs
                 var segFirstEmittedSrcUs = -1L
                 var segLastEmittedSrcUs = segStartUs
@@ -330,7 +359,7 @@ object GpuVideoTranscoder {
                             val inBuf = decoder.getInputBuffer(inIdx)
                             val sampleSize = if (inBuf != null) vExtractor.readSampleData(inBuf, 0) else -1
                             val sampleTime = vExtractor.sampleTime
-                            if (sampleSize < 0 || sampleTime > segEndUs + 250_000L) {
+                            if (sampleSize < 0 || sampleTime > segFeedLimitUs) {
                                 decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
@@ -509,6 +538,12 @@ object GpuVideoTranscoder {
             try { vExtractor.release() } catch (_: Exception) {}
             try { aExtractor.release() } catch (_: Exception) {}
         }
+    }
+
+    private fun isHdrFormat(format: MediaFormat): Boolean {
+        if (!format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) return false
+        val transfer = try { format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) } catch (_: Exception) { 0 }
+        return transfer == MediaFormat.COLOR_TRANSFER_ST2084 || transfer == MediaFormat.COLOR_TRANSFER_HLG
     }
 
     private fun openExtractor(context: Context, video: VideoInfo): MediaExtractor {

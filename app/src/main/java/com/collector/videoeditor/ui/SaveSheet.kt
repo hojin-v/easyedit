@@ -12,10 +12,16 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,19 +46,33 @@ fun SaveDialog(
     onDismiss: () -> Unit
 ) {
     val video = state.video ?: return
-    val keptSegs = state.segments.filter { it.keep }
+    val context = LocalContext.current
+    val keptSegs = state.effectiveSegments.filter { it.keep }
     val effectiveConfig = state.exportConfig.copy(
         losslessStreamCopy = state.canStreamCopy && state.exportConfig.losslessStreamCopy,
         matchSourceBitrate = true,
         qualityScale = 0.92f // Always auto-optimal perceptual quality!
     )
-    val estBytes = VideoExporter.estimateOutputSizeBytes(
+    val initialEstBytes = VideoExporter.estimateOutputSizeBytes(
         video = video,
         keptSegments = keptSegs,
         crop = state.cropRect,
         hasActiveWatermarks = state.hasActiveWatermarks,
         config = effectiveConfig
     )
+    var estBytes by remember(video.uri, keptSegs, state.cropRect, state.hasActiveWatermarks, effectiveConfig) {
+        mutableLongStateOf(initialEstBytes)
+    }
+    LaunchedEffect(video.uri, keptSegs, state.cropRect, state.hasActiveWatermarks, effectiveConfig) {
+        estBytes = VideoExporter.estimateExactOutputSizeBytes(
+            context = context,
+            video = video,
+            keptSegments = keptSegs,
+            crop = state.cropRect,
+            hasActiveWatermarks = state.hasActiveWatermarks,
+            config = effectiveConfig
+        )
+    }
     val origBytes = video.fileSizeBytes.coerceAtLeast(1L)
     val deltaPct = (((estBytes - origBytes).toDouble() / origBytes.toDouble()) * 100.0).toInt()
 
@@ -206,6 +226,12 @@ fun SaveDialog(
                                 color = EditorColors.TextPrimary,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "길이 ${formatTimeMs(video.durationMs)} → ${formatTimeMs(state.totalKeptDurationMs)}",
+                                color = EditorColors.TextSecondary,
+                                fontSize = 11.sp
                             )
                         }
                         Box(
