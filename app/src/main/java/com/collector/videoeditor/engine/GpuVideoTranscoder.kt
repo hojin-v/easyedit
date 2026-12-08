@@ -79,7 +79,8 @@ object GpuVideoTranscoder {
         varying vec2 vCodedUv;
 
         vec4 sampleTd(vec2 td) {
-            vec2 c = clamp(td, vec2(0.001), vec2(0.999));
+            vec2 halfTexel = uTexelSize * 0.5;
+            vec2 c = clamp(td, halfTexel, vec2(1.0) - halfTexel);
             vec2 st = (uTexMatrix * vec4(c.x, 1.0 - c.y, 0.0, 1.0)).xy;
             return texture2D(sTexture, st);
         }
@@ -193,6 +194,7 @@ object GpuVideoTranscoder {
 
             // 1. Configure Hardware Encoder with COLOR_FormatSurface (ZERO CPU YUV copies!)
             // Auto-use HEVC for >4K (e.g. Galaxy S26 Ultra 8K) since H.264 maxes out at 4K!
+            val isHdrSource = isHdrFormat(inVideoFormat)
             val requiresHevc = maxOf(outW, outH) > 4096 || (outW.toLong() * outH.toLong() > 3840L * 2160L)
             val encMime = if (requiresHevc) "video/hevc" else config.codec.mime
             val encFps = video.fps.roundToInt().coerceIn(15, 240)
@@ -205,6 +207,9 @@ object GpuVideoTranscoder {
                 // Let Snapdragon/Exynos VPU run at maximum offline transcode throughput (300-500fps on S26 Ultra!)
                 setInteger(MediaFormat.KEY_PRIORITY, 1)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                // Preserve exact SDR color space (or BT.709 SDR after HDR tone-mapping) so gamma/colors never shift!
+                // Use SOURCE video dimensions (not cropped outW/outH) so cropping an HD BT.709 video never flips to BT.601!
+                applyOutputColorMetadata(this, inVideoFormat, isHdrSource, video.width, video.height)
                 if (encMime == "video/avc") {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
                     // Do NOT cap KEY_LEVEL to 4.2 (1080p60) — allow 4K60/120fps (Level 5.1/5.2/6.0)!
@@ -249,10 +254,17 @@ object GpuVideoTranscoder {
             )
 
             // 3. Configure Hardware Decoder outputting directly to SurfaceTexture GPU Surface!
+            // CRITICAL: Force KEY_ROTATION = 0 on the decoder so SurfaceTexture.getTransformMatrix()
+            // NEVER pre-rotates portrait (90°/180°/270°) videos! We apply display->coded crop & watermark
+            // coordinates in coded buffer space and preserve video.rotation via muxer.setOrientationHint().
             // On Android 12+ (S26 Ultra HDR10+/HLG camera clips), request hardware HDR->SDR tone-mapping
             // so 10-bit PQ/HLG footage never washes out on the 8-bit GLES20 pipeline!
-            val isHdrSource = isHdrFormat(inVideoFormat)
-            val decFormat = MediaFormat(inVideoFormat).apply {
+            val unrotatedInFormat = MediaFormat(inVideoFormat).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    setInteger(MediaFormat.KEY_ROTATION, 0)
+                }
+            }
+            val decFormat = MediaFormat(unrotatedInFormat).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 1)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 if (isHdrSource && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -264,7 +276,7 @@ object GpuVideoTranscoder {
                 decoder.configure(decFormat, eglHelper.decoderOutputSurface, null, 0)
             } catch (e: Exception) {
                 Log.w(TAG, "Decoder high-throughput/tone-map config fallback: ${e.message}")
-                decoder.configure(inVideoFormat, eglHelper.decoderOutputSurface, null, 0)
+                decoder.configure(unrotatedInFormat, eglHelper.decoderOutputSurface, null, 0)
             }
             decoder.start()
 
@@ -373,7 +385,8 @@ object GpuVideoTranscoder {
                     if (decOutIdx >= 0) {
                         val isEos = (decOutInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val ptsUs = decOutInfo.presentationTimeUs
-                        val doRender = !isEos && decOutInfo.size > 0 && ptsUs >= segStartUs && ptsUs <= segEndUs
+                        val withinEnd = if (segEndUs == Long.MAX_VALUE) true else (ptsUs < segEndUs)
+                        val doRender = !isEos && decOutInfo.size > 0 && ptsUs >= segStartUs && withinEnd
 
                         if (doRender) {
                             eglHelper.armFrameWait()
@@ -436,7 +449,7 @@ object GpuVideoTranscoder {
                             }
                         }
 
-                        if (isEos || ptsUs > segEndUs) {
+                        if (isEos || (segEndUs != Long.MAX_VALUE && ptsUs >= segEndUs)) {
                             segOutputDone = true
                         }
                     } else {
@@ -468,30 +481,48 @@ object GpuVideoTranscoder {
                 )
                 val aBuf = ByteBuffer.allocate(512 * 1024)
                 val aInfo = MediaCodec.BufferInfo()
-                var lastAudioPts = -1L
+                val aStabilizer = inAudioFormat?.let { af ->
+                    val csd0 = if (af.containsKey("csd-0")) {
+                        af.getByteBuffer("csd-0")?.let { bb -> ByteArray(bb.remaining()).also { bb.duplicate().get(it) } }
+                    } else null
+                    val sr = if (af.containsKey(MediaFormat.KEY_SAMPLE_RATE)) af.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+                    VideoExporter.AudioPtsStabilizer(af.getString(MediaFormat.KEY_MIME), sr, csd0)
+                }
 
-                for ((segStartUs, segEndUs, segOutOffset) in audioSegmentOffsets) {
-                    aExtractor.seekTo(segStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                for ((idx, segTriple) in audioSegmentOffsets.withIndex()) {
+                    val (segStartUs, segEndUs, segOutOffset) = segTriple
+                    aStabilizer?.resetForNewSegment()
+                    aExtractor.seekTo(segStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    val segEndOutUs = if (idx + 1 < audioSegmentOffsets.size) {
+                        audioSegmentOffsets[idx + 1].third
+                    } else {
+                        outTimelineOffsetUs
+                    }
+                    val audioFrameDurUs = aStabilizer?.frameDurUs ?: 23_220L
+                    val outEndLimitUs = segEndOutUs - (audioFrameDurUs / 2L)
                     while (true) {
                         coroutineContext.ensureActive()
                         val sampleTime = aExtractor.sampleTime
-                        if (sampleTime < 0 || sampleTime > segEndUs) break
+                        if (sampleTime < 0 || sampleTime > segEndUs + frameStepUs * 2L) break
                         if (sampleTime < segStartUs) {
-                            aExtractor.advance()
+                            if (!aExtractor.advance()) break
                             continue
                         }
+                        val projectedOutPts = aStabilizer?.peekNextPtsUs(segOutOffset, sampleTime - segStartUs)
+                            ?: (segOutOffset + (sampleTime - segStartUs))
+                        if (projectedOutPts > outEndLimitUs) break
+
                         val sz = aExtractor.readSampleData(aBuf, 0)
                         if (sz <= 0) break
-                        var outPts = segOutOffset + (sampleTime - segStartUs)
-                        if (outPts <= lastAudioPts) outPts = lastAudioPts + 1000L
-                        lastAudioPts = outPts
+                        val outPts = aStabilizer?.nextPtsUs(segOutOffset, sampleTime - segStartUs)
+                            ?: (segOutOffset + (sampleTime - segStartUs))
 
                         aInfo.offset = 0
                         aInfo.size = sz
                         aInfo.presentationTimeUs = outPts
                         aInfo.flags = 0
                         muxer.writeSampleData(outAudioTrack, aBuf, aInfo)
-                        aExtractor.advance()
+                        if (!aExtractor.advance()) break
                     }
                 }
             }
@@ -538,6 +569,40 @@ object GpuVideoTranscoder {
             try { vExtractor.release() } catch (_: Exception) {}
             try { aExtractor.release() } catch (_: Exception) {}
         }
+    }
+
+    internal fun applyOutputColorMetadata(
+        encFormat: MediaFormat,
+        inVideoFormat: MediaFormat,
+        wasHdrToneMapped: Boolean,
+        srcW: Int,
+        srcH: Int
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (wasHdrToneMapped) {
+            encFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            encFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            encFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            return
+        }
+        val std = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+            try { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) } catch (_: Exception) { 0 }
+        } else 0
+        val xfer = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+            try { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) } catch (_: Exception) { 0 }
+        } else 0
+        val range = if (inVideoFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+            try { inVideoFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) } catch (_: Exception) { 0 }
+        } else 0
+
+        val defaultStd = if (maxOf(srcW, srcH) >= 720) {
+            MediaFormat.COLOR_STANDARD_BT709
+        } else {
+            MediaFormat.COLOR_STANDARD_BT601_NTSC
+        }
+        encFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, if (std > 0) std else defaultStd)
+        encFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, if (xfer > 0) xfer else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        encFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, if (range > 0) range else MediaFormat.COLOR_RANGE_LIMITED)
     }
 
     private fun isHdrFormat(format: MediaFormat): Boolean {

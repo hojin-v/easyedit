@@ -333,11 +333,134 @@ class LosslessStreamCopyMuxerTest {
         }
     }
 
+    @Test
+    fun audioPtsStabilizer_eliminatesMkv1msQuantizedAacDriftOver32Minutes() {
+        // Simulate 32 minutes (83,075 frames) of 44.1kHz AAC-LC quantized to 1ms like MKV!
+        val sampleRate = 44100
+        val frameCount = 83_075
+        val asc = byteArrayOf(0x12, 0x10) // AAC-LC 44.1kHz stereo -> 1024 samples/frame
+        val stabilizer = VideoExporter.AudioPtsStabilizer("audio/mp4a-latm", sampleRate, asc)
+        stabilizer.resetForNewSegment()
+
+        var lastOutPts = -1L
+        var accumulatedTicks = 0L
+        for (i in 0 until frameCount) {
+            val trueUs = Math.round(i * 1024.0 * 1_000_000.0 / sampleRate.toDouble())
+            val mkvQuantizedUs = (trueUs / 1000L) * 1000L // 1ms MKV quantization (23ms / 24ms)
+            val outPts = stabilizer.nextPtsUs(0L, mkvQuantizedUs)
+            if (lastOutPts >= 0L) {
+                val deltaUs = outPts - lastOutPts
+                // Exact HALF_UP scaling used by Media3 Mp4Muxer Boxes.vuFromUs
+                val ticks = Math.round(deltaUs * sampleRate.toDouble() / 1_000_000.0)
+                assertEquals("Every stabilized AAC frame must map to exact 1024 ticks", 1024L, ticks)
+                accumulatedTicks += ticks
+            }
+            lastOutPts = outPts
+        }
+        val expectedTotalTicks = (frameCount - 1) * 1024L
+        assertEquals("Zero cumulative drift over 32 minutes", expectedTotalTicks, accumulatedTicks)
+    }
+
+    @Test
+    fun audioPtsStabilizer_multiSegmentSplice_neverProducesZeroOrShortAudioDelta() {
+        val sampleRate = 44100
+        val asc = byteArrayOf(0x12, 0x10)
+        val stabilizer = VideoExporter.AudioPtsStabilizer("audio/mp4a-latm", sampleRate, asc)
+
+        var lastOutPts = -1L
+        // Segment 1: runs slightly past 10.000s (e.g. to 10.025s), then Segment 2 starts at segOutOffset=10.000s!
+        stabilizer.resetForNewSegment()
+        for (i in 0 until 433) {
+            val relUs = Math.round(i * 1024.0 * 1_000_000.0 / sampleRate.toDouble())
+            val out = stabilizer.nextPtsUs(0L, relUs)
+            if (lastOutPts >= 0L) {
+                val ticks = Math.round((out - lastOutPts) * sampleRate.toDouble() / 1_000_000.0)
+                assertTrue("Seg 1 audio delta must be >= 1024 ticks, got $ticks", ticks >= 1024L)
+            }
+            lastOutPts = out
+        }
+        // Segment 2 starts at 10_000_000us (overlapping the trailing audio packet from Seg 1)
+        stabilizer.resetForNewSegment()
+        for (i in 0 until 200) {
+            val relUs = Math.round(i * 1024.0 * 1_000_000.0 / sampleRate.toDouble())
+            val out = stabilizer.nextPtsUs(10_000_000L, relUs)
+            val ticks = Math.round((out - lastOutPts) * sampleRate.toDouble() / 1_000_000.0)
+            assertEquals("Every audio frame across splice boundary must stay >= 1024 ticks (no 0-tick overlap)", 1024L, ticks)
+            lastOutPts = out
+        }
+    }
+
+    @Test
+    fun mp4PostProcessor_convertsCttsV1NegativeOffsetsToUniversalCttsV0WithElst() {
+        // Standard 1080p50 H.264 High Profile SPS + PPS
+        val sps = byteArrayOf(
+            0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte(),
+            0x67.toByte(), 0x64.toByte(), 0x00.toByte(), 0x2A.toByte(),
+            0xAC.toByte(), 0xD9.toByte(), 0x40.toByte(), 0x78.toByte(),
+            0x02.toByte(), 0x27.toByte(), 0xE5.toByte(), 0xC0.toByte(),
+            0x44.toByte(), 0x00.toByte(), 0x00.toByte(), 0x03.toByte(),
+            0x00.toByte(), 0x04.toByte(), 0x00.toByte(), 0x00.toByte(),
+            0x03.toByte(), 0x01.toByte(), 0x90.toByte(), 0x3C.toByte(),
+            0x60.toByte(), 0xC6.toByte(), 0x58.toByte()
+        )
+        val pps = byteArrayOf(
+            0x00.toByte(), 0x00.toByte(), 0x00.toByte(), 0x01.toByte(),
+            0x68.toByte(), 0xEB.toByte(), 0xE3.toByte(), 0xCB.toByte(),
+            0x22.toByte(), 0xC0.toByte()
+        )
+        val vFmt = Format.Builder()
+            .setSampleMimeType("video/avc")
+            .setWidth(1920)
+            .setHeight(1080)
+            .setFrameRate(30f)
+            .setInitializationData(listOf(sps, pps))
+            .build()
+
+        // 30fps B-pyramid from zxzcc00 MKV (+134ms, -67ms, -33ms, +66ms)
+        val decodePtsUs = listOf(
+            0L, 134_000L, 67_000L, 34_000L, 100_000L,
+            267_000L, 200_000L, 167_000L, 234_000L
+        )
+        val outFile = File.createTempFile("ctts_v0_test_", ".mp4")
+        try {
+            val muxer = Mp4Muxer.Builder(SeekableMuxerOutput.of(outFile.absolutePath))
+                .setSampleBatchingEnabled(true)
+                .setSampleCopyingEnabled(true)
+                .setAttemptStreamableOutputEnabled(false)
+                .build()
+            val vTrack = muxer.addTrack(vFmt)
+            val keySlice = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte(), 0x21, 0xA0.toByte())
+            val nonKeySlice = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x24, 0x6C, 0x41)
+            for ((idx, ptsUs) in decodePtsUs.withIndex()) {
+                val payload = if (idx == 0) keySlice else nonKeySlice
+                muxer.writeSampleData(vTrack, ByteBuffer.wrap(payload), BufferInfo(ptsUs, payload.size, if (idx == 0) C.BUFFER_FLAG_KEY_FRAME else 0))
+            }
+            muxer.close()
+
+            assertTrue("Post-processor must normalize ctts v1 -> v0", Mp4PostProcessor.normalizeMoovForUniversalCompatibility(outFile))
+
+            val parsed = parseVideoTrackTiming(outFile)
+            assertTrue("ctts box must exist", parsed.hasCtts)
+            assertEquals("ctts must be converted to universal version 0", 0, parsed.cttsVersion)
+            assertTrue("All ctts v0 offsets must be >= 0, min=${parsed.minCttsOffset}", parsed.minCttsOffset >= 0L)
+            assertTrue("elst media_time must compensate ctts shift (> 0), got ${parsed.elstMediaTime}", parsed.elstMediaTime > 0L)
+            assertEquals(decodePtsUs.size, parsed.reconstructedPtsUs.size)
+            for (i in decodePtsUs.indices) {
+                assertEquals("Frame #$i PTS after ctts v0 + elst must match exactly", decodePtsUs[i], parsed.reconstructedPtsUs[i])
+            }
+        } finally {
+            outFile.delete()
+        }
+    }
+
     // ==================== Minimal ISO-BMFF helpers for verification ====================
 
     private data class ParsedTrackTiming(
         val timescale: Int,
         val hasCtts: Boolean,
+        val cttsVersion: Int,
+        val minCttsOffset: Long,
+        val elstMediaTime: Long,
         val chunkCount: Int,
         val reconstructedPtsUs: List<Long>
     )
@@ -350,6 +473,26 @@ class LosslessStreamCopyMuxerTest {
             while (pos < moov.second) {
                 val (hdrLen, size, type) = readBoxHeader(raf, pos, moov.second)
                 if (type == "trak") {
+                    val edts = findBox(raf, pos + hdrLen, pos + size, "edts")
+                    var elstMediaTime = 0L
+                    if (edts != null) {
+                        val elst = findBox(raf, edts.first, edts.second, "elst")
+                        if (elst != null) {
+                            raf.seek(elst.first)
+                            val ev = raf.readUnsignedByte()
+                            raf.seek(elst.first + 4)
+                            val ec = raf.readInt()
+                            if (ec >= 1) {
+                                if (ev == 0) {
+                                    raf.readInt()
+                                    elstMediaTime = raf.readInt().toLong()
+                                } else {
+                                    raf.readLong()
+                                    elstMediaTime = raf.readLong()
+                                }
+                            }
+                        }
+                    }
                     val mdia = findBox(raf, pos + hdrLen, pos + size, "mdia")!!
                     val hdlr = findBox(raf, mdia.first, mdia.second, "hdlr")!!
                     raf.seek(hdlr.first + 8)
@@ -384,14 +527,19 @@ class LosslessStreamCopyMuxerTest {
 
                         val cttsBox = findBox(raf, stbl.first, stbl.second, "ctts")
                         val cttsTicks = ArrayList<Long>()
+                        var cttsVersion = -1
+                        var minCttsOffset = 0L
                         if (cttsBox != null) {
                             raf.seek(cttsBox.first)
                             val cVer = raf.readUnsignedByte()
+                            cttsVersion = cVer
                             raf.seek(cttsBox.first + 4)
                             val cCnt = raf.readInt()
+                            minCttsOffset = Long.MAX_VALUE
                             repeat(cCnt) {
                                 val c = raf.readInt()
                                 val o = if (cVer == 0) (raf.readInt().toLong() and 0xFFFFFFFFL) else raf.readInt().toLong()
+                                if (o < minCttsOffset) minCttsOffset = o
                                 repeat(c) { cttsTicks.add(o) }
                             }
                         }
@@ -406,10 +554,10 @@ class LosslessStreamCopyMuxerTest {
 
                         val ptsUs = dtsTicks.indices.map { i ->
                             val cOff = if (i < cttsTicks.size) cttsTicks[i] else 0L
-                            val ptsTick = dtsTicks[i] + cOff
+                            val ptsTick = dtsTicks[i] + cOff - elstMediaTime
                             Math.round(ptsTick * 1_000_000.0 / timescale.toDouble())
                         }
-                        return ParsedTrackTiming(timescale, cttsBox != null, chunkCount, ptsUs)
+                        return ParsedTrackTiming(timescale, cttsBox != null, cttsVersion, minCttsOffset, elstMediaTime, chunkCount, ptsUs)
                     }
                 }
                 pos += size

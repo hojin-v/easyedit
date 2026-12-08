@@ -51,7 +51,7 @@ fun SaveDialog(
     val effectiveConfig = state.exportConfig.copy(
         losslessStreamCopy = state.canStreamCopy && state.exportConfig.losslessStreamCopy,
         matchSourceBitrate = true,
-        qualityScale = 0.92f // Always auto-optimal perceptual quality!
+        qualityScale = 1.0f // Preserve full perceptual source quality with anti-bloat cap!
     )
     val initialEstBytes = VideoExporter.estimateOutputSizeBytes(
         video = video,

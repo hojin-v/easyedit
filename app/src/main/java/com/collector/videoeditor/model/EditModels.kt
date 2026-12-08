@@ -176,7 +176,7 @@ data class ExportConfig(
     val losslessStreamCopy: Boolean = false, // Available when ONLY timeline cuts exist (no crop/watermark)
     val codec: ExportCodec = ExportCodec.H264,
     val matchSourceBitrate: Boolean = true,  // Strictly cap bitrate <= source * areaRatio (prevents bloat!)
-    val qualityScale: Float = 0.92f,         // Auto-optimal perceptual quality (no manual slider needed)
+    val qualityScale: Float = 1.0f,          // Preserve 100% perceptual source quality (anti-bloat cap prevents bloat!)
     val outputFileName: String = ""
 )
 

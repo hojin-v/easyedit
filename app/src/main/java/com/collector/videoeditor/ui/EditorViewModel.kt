@@ -711,7 +711,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val finalConfig = st.exportConfig.copy(
             losslessStreamCopy = st.canStreamCopy && st.exportConfig.losslessStreamCopy,
             matchSourceBitrate = true,
-            qualityScale = 0.92f
+            qualityScale = 1.0f
         )
 
         ExportJobManager.startExport(
